@@ -29,7 +29,7 @@
         "label": "Price Provider",
         "options": ["alanchand"],
         "defaultValue": "alanchand",
-        "description": "More provider adapters can be added without changing the panel."
+        "description": "AlanChand uses the public currencies page."
       },
       {
         "key": "refreshMinutes",

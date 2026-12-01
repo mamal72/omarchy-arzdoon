@@ -1,160 +1,132 @@
-"""Alanchand adapter: reads only tables whose class includes CurrencyTbl."""
+"""Read AlanChand's Persian currencies page, where rates are quoted in toman."""
 
 from __future__ import annotations
 
-import math
 import re
-import time
 from html.parser import HTMLParser
-from typing import TypedDict
-from urllib.request import Request, urlopen
+from typing import override
 
 from .base import (
     MAX_NAME_LENGTH,
     MAX_PRICE_ROWS,
     MAX_PRICE_VALUE,
-    MAX_RESPONSE_BYTES,
     PriceRow,
     ProviderInfo,
     ProviderSnapshot,
     valid_code,
 )
+from .transport import fetch_page
 
-INFO = ProviderInfo("alanchand", "AlanChand", "https://alanchand.com/")
+INFO = ProviderInfo("alanchand", "AlanChand", "https://alanchand.com/currencies-price")
 
-PERSIAN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789")
-ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
-
-
-class ParsedRow(TypedDict):
-    url: str
-    name: str
-    buyText: str
-    sellText: str
-    direction: str
+DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩٫", "01234567890123456789.")
+PRICE = re.compile(
+    r"(?:[0-9]+|[0-9]{1,3}(?P<separator>[,٬ ])[0-9]{3}(?:(?P=separator)[0-9]{3})*)(?:\.[0-9]+)?"
+)
 
 
 def clean_text(value: str) -> str:
-    return re.sub(r"\s+", " ", value).strip()
-
-
-def ascii_number(value: str) -> str:
-    return clean_text(value).translate(PERSIAN_DIGITS).translate(ARABIC_DIGITS)
+    return " ".join(value.split())
 
 
 def numeric_value(value: str) -> int | float | None:
-    cleaned = ascii_number(value).replace(",", "")
-    if not cleaned or cleaned == "-" or len(cleaned) > 24:
+    text = clean_text(value).translate(DIGITS)
+    if len(text) > 24 or PRICE.fullmatch(text) is None:
         return None
-    try:
-        number = float(cleaned) if "." in cleaned else int(cleaned)
-    except ValueError:
-        return None
-    if not math.isfinite(number) or abs(number) > MAX_PRICE_VALUE:
-        return None
-    return number
+    text = text.replace(",", "").replace("٬", "").replace(" ", "")
+    number = float(text) if "." in text else int(text)
+    return number if 0 < number <= MAX_PRICE_VALUE else None
 
 
 class CurrencyTableParser(HTMLParser):
     def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
+        super().__init__()
         self.table_depth = 0
-        self.in_currency_table = False
-        self.in_row = False
-        self.current_row: ParsedRow | None = None
-        self.active_cell = ""
-        self.cell_parts: list[str] = []
+        self.code = ""
+        self.fields: dict[str, list[str]] = {}
+        self.field = ""
+        self.field_tag = ""
+        self.in_small = False
+        self.direction = "flat"
         self.rows: list[PriceRow] = []
 
-    @staticmethod
-    def attrs_dict(attrs: list[tuple[str, str | None]]) -> dict[str, str]:
-        return {key: (value or "") for key, value in attrs}
-
+    @override
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        data = self.attrs_dict(attrs)
+        data = {key: value or "" for key, value in attrs}
         classes = set(data.get("class", "").split())
-
+        live_key = "c." + self.code.lower()
         if tag == "table":
-            if self.in_currency_table:
+            if self.table_depth:
                 self.table_depth += 1
-            elif "CurrencyTbl" in classes:
-                self.in_currency_table = True
+            elif {"v4-ctbl", "v4-ltbl__t"} <= classes:
                 self.table_depth = 1
-
-        if not self.in_currency_table:
+            return
+        if self.table_depth != 1 or len(self.rows) >= MAX_PRICE_ROWS:
             return
 
         if tag == "tr":
-            self.in_row = True
-            self.current_row = {
-                "url": self._row_url(data.get("onclick", "")),
-                "name": "",
-                "buyText": "",
-                "sellText": "",
-                "direction": "flat",
-            }
-        elif self.in_row and self.current_row is not None and tag == "td":
-            for candidate in ("currName", "buyPrice", "sellPrice"):
-                if candidate in classes:
-                    self.active_cell = candidate
-                    self.cell_parts = []
-                    break
-        elif (
-            self.in_row
-            and self.current_row is not None
-            and self.active_cell == "sellPrice"
-            and tag == "span"
-            and "priceSymbol" in classes
-        ):
-            if "up" in classes:
-                self.current_row["direction"] = "up"
-            elif "down" in classes:
-                self.current_row["direction"] = "down"
-
-    def handle_endtag(self, tag: str) -> None:
-        if not self.in_currency_table:
+            prefix = INFO.url + "/"
+            target = data.get("data-href", "")
+            code = target.removeprefix(prefix).upper()
+            self.code = code if target.startswith(prefix) and valid_code(code) else ""
+            self.fields = {}
+            self.field = self.field_tag = ""
+            self.in_small = False
+            self.direction = "flat"
+        elif not self.code:
             return
+        elif tag == "th" and data.get("scope") == "row":
+            self.capture("name", tag)
+        elif tag == "small" and self.field == "name":
+            self.in_small = True
+        elif data.get("data-live") == live_key and data.get("data-f") in {"s", "b"}:
+            self.capture(data["data-f"], tag)
+        elif "v4-pill" in classes and data.get("data-dir", live_key) == live_key:
+            trend = {"v4-up", "v4-dn"} & classes
+            if trend == {"v4-up"}:
+                self.direction = "up"
+            elif trend == {"v4-dn"}:
+                self.direction = "down"
 
-        if tag == "td" and self.active_cell and self.current_row is not None:
-            value = ascii_number("".join(self.cell_parts))
-            if self.active_cell == "currName":
-                self.current_row["name"] = value
-            elif self.active_cell == "buyPrice":
-                self.current_row["buyText"] = value
-            elif self.active_cell == "sellPrice":
-                self.current_row["sellText"] = value
-            self.active_cell = ""
-            self.cell_parts = []
-        elif tag == "tr" and self.in_row and self.current_row is not None:
-            self.in_row = False
-            if self.current_row.get("name") and self.current_row.get("sellText"):
-                url = self.current_row.get("url", "")
-                code = url.rstrip("/").rsplit("/", 1)[-1].upper() if url else ""
-                if valid_code(code) and len(self.rows) < MAX_PRICE_ROWS:
-                    self.rows.append(
-                        {
-                            "code": code,
-                            "name": self.current_row["name"][:MAX_NAME_LENGTH],
-                            "buy": numeric_value(self.current_row["buyText"]),
-                            "sell": numeric_value(self.current_row["sellText"]),
-                            "direction": self.current_row["direction"],
-                        }
-                    )
-            self.current_row = None
-        elif tag == "table":
+    def capture(self, field: str, tag: str) -> None:
+        self.field = field
+        self.field_tag = tag
+        self.fields[field] = []
+
+    @override
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "table" and self.table_depth:
             self.table_depth -= 1
-            if self.table_depth <= 0:
-                self.in_currency_table = False
-                self.table_depth = 0
+            if not self.table_depth:
+                self.code = ""
+        elif self.table_depth == 1 and self.code:
+            if tag == "tr":
+                self.finish_row()
+                self.code = ""
+            elif tag == "small":
+                self.in_small = False
+            elif tag == self.field_tag:
+                self.field = self.field_tag = ""
 
+    @override
     def handle_data(self, data: str) -> None:
-        if self.in_currency_table and self.in_row and self.active_cell:
-            self.cell_parts.append(data)
+        if self.table_depth == 1 and self.code and self.field and not self.in_small:
+            self.fields[self.field].append(data)
 
-    @staticmethod
-    def _row_url(onclick: str) -> str:
-        match = re.search(r"window\.location\s*=\s*['\"]([^'\"]+)", onclick)
-        return match.group(1) if match else ""
+    def finish_row(self) -> None:
+        name = clean_text("".join(self.fields.get("name", [])))
+        sell = numeric_value("".join(self.fields.get("s", [])))
+        buy = numeric_value("".join(self.fields.get("b", [])))
+        if name and sell is not None and buy is not None:
+            self.rows.append(
+                {
+                    "code": self.code,
+                    "name": name[:MAX_NAME_LENGTH],
+                    "buy": buy,
+                    "sell": sell,
+                    "direction": self.direction,
+                }
+            )
 
 
 def parse(html: str) -> ProviderSnapshot:
@@ -162,7 +134,7 @@ def parse(html: str) -> ProviderSnapshot:
     parser.feed(html)
     parser.close()
     if not parser.rows:
-        raise ValueError("no CurrencyTbl currency rows found")
+        raise ValueError("no valid AlanChand currency quotes found")
     return {
         "schemaVersion": 1,
         "provider": {"id": INFO.id, "name": INFO.name, "url": INFO.url},
@@ -172,31 +144,4 @@ def parse(html: str) -> ProviderSnapshot:
 
 
 def fetch(timeout: float = 12) -> ProviderSnapshot:
-    request = Request(
-        INFO.url,
-        headers={
-            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language": "en-US,en;q=0.9,fa-IR;q=0.8,fa;q=0.7",
-            "Cache-Control": "no-cache",
-            "User-Agent": (
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
-                "Chrome/152 Safari/537.36 Arzdoon/1.0"
-            ),
-        },
-    )
-    deadline = time.monotonic() + timeout
-    with urlopen(request, timeout=timeout) as response:
-        charset = response.headers.get_content_charset() or "utf-8"
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            if time.monotonic() > deadline:
-                raise TimeoutError("response took too long")
-            chunk = response.read(64 * 1024)
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > MAX_RESPONSE_BYTES:
-                raise ValueError("response is too large")
-            chunks.append(chunk)
-    return parse(b"".join(chunks).decode(charset, errors="replace"))
+    return fetch_page(INFO.url, parse, timeout)

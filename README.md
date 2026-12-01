@@ -16,7 +16,7 @@ Arzdoon is an Omarchy bar plugin for live Iranian currency prices. It provides a
 - Per-currency **Show in Bar** switches for selected sell rates
 - A concise `$` bar item without duplicated currency symbols or trend arrows
 - Canonical currency ordering with Istanbul dollar excluded
-- Configurable refresh interval and price provider
+- Configurable refresh interval and provider selection in the panel and Omarchy settings
 - Local last-updated time in English Gregorian format
 - Cached prices during temporary connection failures
 - Placement-aware popup that follows the widget's bar section
@@ -70,7 +70,9 @@ The Rates tab follows a consistent currency order and excludes Istanbul dollar. 
 
 Open the Settings tab to choose the price provider and refresh interval. Arzdoon's Omarchy settings also expose the maximum number of rates that can be shown in the bar.
 
-Selections are saved per provider. State is stored at `$XDG_STATE_HOME/omarchy/arzdoon/state.json`, and the last successful snapshot is cached at `$XDG_CACHE_HOME/arzdoon/snapshot.json`.
+AlanChand is the default source. It reads the Persian [currencies page](https://alanchand.com/currencies-price) and displays buy and sell quotes in toman for the amounts listed by the source. For example, the Japanese yen quote is for 100 JPY.
+
+Pins are saved per provider in `$XDG_STATE_HOME/omarchy/arzdoon/state.json`. The last successful snapshot for each provider is stored at `$XDG_CACHE_HOME/arzdoon/<provider>.json`. On refresh failure, Arzdoon can still read the old `snapshot.json` when it matches the requested provider. The CLI's `--cache-file` option continues to use the exact path supplied.
 
 ## 🛠️ Development
 

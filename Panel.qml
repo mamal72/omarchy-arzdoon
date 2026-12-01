@@ -184,7 +184,7 @@ Panel {
                     PanelHero {
                         width: parent.width
                         title: "Arzdoon"
-                        meta: service ? Model.freshness(service.stale) : "Starting price service…"
+                        meta: service ? Model.freshness(service.stale, service.phase) : "Starting price service…"
                         detail: ""
                         foreground: root.fg
                         fontFamily: root.family
@@ -598,7 +598,7 @@ Panel {
                         }
                         ButtonGroup {
                             options: root.providerOptions()
-                            value: String(service ? service.providerId : root.setting("provider", "alanchand"))
+                            value: String(root.setting("provider", "alanchand"))
                             foreground: root.fg
                             fontFamily: root.family
                             focusable: false

@@ -17,7 +17,7 @@ function sortedRows(prices, pins) {
 
 function compactPrice(value) {
   var n = Number(value)
-  if (!isFinite(n)) return "—"
+  if (value === null || !isFinite(n)) return "—"
   if (Math.abs(n) >= 1000000) return (n / 1000000).toFixed(n >= 10000000 ? 1 : 2).replace(/\.0$/, "") + "m"
   if (Math.abs(n) >= 1000) return (n / 1000).toFixed(n >= 100000 ? 1 : 2).replace(/\.0$/, "") + "k"
   return String(n)
@@ -43,17 +43,22 @@ function barLabel(prices, pins, maximum, vertical) {
   var rows = pinnedRows(prices, pins, maximum)
   if (vertical || !rows.length) return "$"
   return "$  " + rows.map(function(item) {
-    return item.code + " " + compactPrice(item.sell)
+    var lot = String(item.name || "").match(/^(صد|[0-9]+)\s/)
+    var label = lot ? (lot[1] === "صد" ? "100" : lot[1]) + " " + item.code : item.code
+    return label + " " + compactPrice(item.sell)
   }).join("   ")
 }
 
 function formatPrice(value) {
   var n = Number(value)
-  if (!isFinite(n)) return "—"
+  if (value === null || !isFinite(n)) return "—"
   return Math.round(n).toLocaleString(Qt.locale("en_US"), "f", 0)
 }
 
-function freshness(stale) {
+function freshness(stale, phase) {
+  if (phase === "loading") return "Loading prices…"
+  if (phase === "refreshing") return "Refreshing prices…"
+  if (phase === "error") return "Prices unavailable"
   if (stale) return "Cached prices · connection unavailable"
   return "Live market prices"
 }

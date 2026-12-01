@@ -4,23 +4,26 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timezone
+import fcntl
 import json
 import os
-from pathlib import Path
 import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import TypedDict, cast
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN_DIR))
 
-from currency_policy import normalize_snapshot  # noqa: E402
+from currency_policy import normalize_prices, normalize_snapshot  # noqa: E402
 from providers import get, metadata  # noqa: E402
 from providers.base import (  # noqa: E402
     MAX_PRICE_ROWS,
     MAX_RESPONSE_BYTES,
     CachedSnapshot,
-    ProviderSnapshot,
+    PriceRow,
+    ProviderMetadata,
     RuntimeSnapshot,
     valid_code,
 )
@@ -46,7 +49,7 @@ def default_state_path() -> Path:
     return (Path(root) if root else Path.home() / ".local/state") / "omarchy/arzdoon/state.json"
 
 
-def default_cache_path() -> Path:
+def legacy_cache_path() -> Path:
     root = os.environ.get("XDG_CACHE_HOME")
     return (Path(root) if root else Path.home() / ".cache") / "arzdoon/snapshot.json"
 
@@ -69,9 +72,18 @@ def short_error(exc: object) -> str:
 
 def write_json(path: Path, data: object) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    temporary.replace(path)
+    temporary: Path | None = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=path.parent, delete=False
+        ) as handle:
+            temporary = Path(handle.name)
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+            handle.write("\n")
+        temporary.replace(path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def load_state(path: Path) -> State:
@@ -119,41 +131,66 @@ def state_payload(state: State) -> StatePayload:
     }
 
 
-def snapshot(provider_id: str, timeout: float, state: State, cache_path: Path) -> RuntimeSnapshot:
+def read_cached_snapshot(path: Path, provider_id: str) -> CachedSnapshot | None:
+    raw = load_json(path)
+    if not isinstance(raw, dict):
+        return None
+    raw_provider = raw.get("provider")
+    raw_prices = raw.get("prices")
+    unit = raw.get("unit")
+    if (
+        not isinstance(raw_provider, dict)
+        or raw_provider.get("id") != provider_id
+        or not isinstance(raw_prices, list)
+        or raw.get("schemaVersion") != 1
+        or not isinstance(unit, str)
+    ):
+        return None
+    rows = [
+        cast(PriceRow, row)
+        for row in raw_prices[:MAX_PRICE_ROWS]
+        if isinstance(row, dict) and valid_code(str(row.get("code") or ""))
+    ]
+    prices = normalize_prices(rows)
+    if not prices:
+        return None
+    return {
+        "schemaVersion": 1,
+        "provider": cast(ProviderMetadata, raw_provider),
+        "unit": unit,
+        "prices": prices,
+        "localUpdatedAt": str(raw.get("localUpdatedAt") or raw.get("fetchedAt") or ""),
+        "stale": True,
+    }
+
+
+def snapshot(
+    provider_id: str, timeout: float, state: State, cache_file: Path | None
+) -> RuntimeSnapshot:
     provider = get(provider_id)
+    legacy = legacy_cache_path()
+    cache_path = cache_file if cache_file is not None else legacy.with_name(f"{provider_id}.json")
     error: str | None = None
     cache_read_at: str | None = None
     try:
         base = normalize_snapshot(provider.fetch(timeout=timeout))
+        if not base["prices"]:
+            raise ValueError("no supported currency quotes found")
         cached: CachedSnapshot = {
             **base,
-            "localUpdatedAt": datetime.now(timezone.utc).isoformat(),
+            "localUpdatedAt": datetime.now(UTC).isoformat(),
             "stale": False,
         }
         write_json(cache_path, cached)
     except Exception as exc:
-        raw = load_json(cache_path)
-        if not isinstance(raw, dict):
+        previous = read_cached_snapshot(cache_path, provider_id)
+        if previous is None and cache_file is None:
+            previous = read_cached_snapshot(legacy, provider_id)
+        if previous is None:
             raise RuntimeError(f"{provider_id}: {short_error(exc)}") from exc
-        raw_provider = raw.get("provider")
-        if not isinstance(raw_provider, dict) or raw_provider.get("id") != provider_id or not raw.get("prices"):
-            raise RuntimeError(f"{provider_id}: {short_error(exc)}") from exc
-        cached_prices = raw.get("prices")
-        if not isinstance(cached_prices, list):
-            raise RuntimeError(f"{provider_id}: {short_error(exc)}") from exc
-        raw["prices"] = [
-            row
-            for row in cached_prices[:MAX_PRICE_ROWS]
-            if isinstance(row, dict) and valid_code(str(row.get("code") or ""))
-        ]
-        base = normalize_snapshot(cast(ProviderSnapshot, raw))
-        cached = {
-            **base,
-            "localUpdatedAt": str(raw.get("localUpdatedAt") or raw.get("fetchedAt") or ""),
-            "stale": True,
-        }
+        cached = previous
         error = short_error(exc)
-        cache_read_at = datetime.now(timezone.utc).isoformat()
+        cache_read_at = datetime.now(UTC).isoformat()
 
     current_state = state_payload(state)
     result: RuntimeSnapshot = {
@@ -175,9 +212,11 @@ def snapshot(provider_id: str, timeout: float, state: State, cache_path: Path) -
 
 
 def parser() -> argparse.ArgumentParser:
-    result = argparse.ArgumentParser(description="Currency data bridge for the Arzdoon Omarchy plugin")
+    result = argparse.ArgumentParser(
+        description="Currency data bridge for the Arzdoon Omarchy plugin"
+    )
     result.add_argument("--state-file", type=Path, default=default_state_path())
-    result.add_argument("--cache-file", type=Path, default=default_cache_path())
+    result.add_argument("--cache-file", type=Path)
     sub = result.add_subparsers(dest="command", required=True)
 
     fetch_parser = sub.add_parser("snapshot")
@@ -194,29 +233,32 @@ def parser() -> argparse.ArgumentParser:
 
 def main() -> int:
     args = parser().parse_args()
-    state = load_state(args.state_file)
     try:
         output: object
         if args.command == "providers":
             output = {"providers": metadata()}
-        elif args.command == "set-provider":
-            get(args.provider)
-            state["provider"] = args.provider
-            write_json(args.state_file, state)
-            output = state_payload(state)
-        elif args.command == "pin":
-            provider_id = args.provider or state["provider"]
-            get(provider_id)
-            toggle_pin(state, provider_id, args.code)
-            write_json(args.state_file, state)
-            state["provider"] = provider_id
-            output = state_payload(state)
         else:
-            provider_id = args.provider or state["provider"]
-            get(provider_id)
-            state["provider"] = provider_id
-            write_json(args.state_file, state)
-            output = snapshot(provider_id, args.timeout, state, args.cache_file)
+            state_path: Path = args.state_file
+            state_path.parent.mkdir(parents=True, exist_ok=True)
+            with state_path.with_suffix(state_path.suffix + ".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                state = load_state(state_path)
+                provider_id = args.provider
+                if args.command != "set-provider" and not provider_id:
+                    provider_id = state["provider"]
+                get(provider_id)
+                if args.command == "pin":
+                    toggle_pin(state, provider_id, args.code)
+                else:
+                    state["provider"] = provider_id
+                write_json(state_path, state)
+
+            if args.command == "snapshot":
+                output = snapshot(provider_id, args.timeout, state, args.cache_file)
+            elif args.command == "pin":
+                output = state_payload({**state, "provider": provider_id})
+            else:
+                output = state_payload(state)
         print(json.dumps(output, ensure_ascii=False, separators=(",", ":")))
         return 0
     except Exception as exc:

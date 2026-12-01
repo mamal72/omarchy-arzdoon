@@ -12,7 +12,7 @@ QtObject {
     property string error: ""
     property string providerId: "alanchand"
     property string providerName: "AlanChand"
-    property string providerUrl: "https://alanchand.com/"
+    property string providerUrl: "https://alanchand.com/currencies-price"
     property string localUpdatedAt: ""
     property bool stale: false
     property var prices: []
@@ -22,6 +22,9 @@ QtObject {
     property int refreshMinutes: 5
     property string requestedProvider: "alanchand"
     property var pendingActions: []
+    property string fetchProvider: ""
+    property bool refreshPending: false
+    property bool fetchTimedOut: false
 
     readonly property int maxOutputChars: 2097152
     readonly property int maxRows: 200
@@ -96,6 +99,8 @@ QtObject {
         refreshMinutes = nextMinutes;
         if (requestedProvider !== nextProvider) {
             requestedProvider = nextProvider;
+            if (prices.length && providerId !== requestedProvider)
+                stale = true;
             refresh();
         }
     }
@@ -103,9 +108,16 @@ QtObject {
     function refresh(): void {
         if (fetchProc.running)
             return;
+        if (actionProc.running || pendingActions.length) {
+            refreshPending = true;
+            return;
+        }
+        refreshPending = false;
+        fetchTimedOut = false;
+        fetchProvider = requestedProvider;
         phase = prices.length ? "refreshing" : "loading";
         error = "";
-        fetchProc.command = [executable, "snapshot", "--provider", requestedProvider];
+        fetchProc.command = [executable, "snapshot", "--provider", fetchProvider];
         fetchProc.running = true;
     }
 
@@ -119,8 +131,13 @@ QtObject {
     }
 
     function runNextAction(): void {
-        if (actionProc.running || pendingActions.length === 0)
+        if (fetchProc.running || actionProc.running)
             return;
+        if (!pendingActions.length) {
+            if (refreshPending)
+                refresh();
+            return;
+        }
         var next = pendingActions.slice();
         var args = next.shift();
         pendingActions = next;
@@ -133,8 +150,10 @@ QtObject {
     }
 
     function applyState(data: var): void {
-        pins = cleanPins(data.pins);
-        revision++;
+        if (data.selectedProvider === providerId) {
+            pins = cleanPins(data.pins);
+            revision++;
+        }
     }
 
     function applySnapshot(raw: string): void {
@@ -143,7 +162,8 @@ QtObject {
             if (text.length > maxOutputChars)
                 throw new Error("provider response is too large");
             var data = JSON.parse(text);
-            if (!data.prices || !data.provider)
+            if (!data.prices || !data.provider || data.provider.id !== fetchProvider
+                    || data.selectedProvider !== fetchProvider)
                 throw new Error("invalid provider response");
             var cleaned = cleanPrices(data.prices);
             if (!cleaned.length)
@@ -154,26 +174,41 @@ QtObject {
             providerUrl = safeUrl(data.provider.url);
             localUpdatedAt = cleanText(data.localUpdatedAt, 40);
             stale = data.stale === true;
-            providers = cleanProviders(data.providers);
             applyState(data);
             phase = stale ? "stale" : "ready";
             error = cleanText(data.error, maxErrorChars);
         } catch (e) {
-            phase = prices.length ? "stale" : "error";
-            error = cleanText(e, maxErrorChars);
+            failRefresh(e);
+        }
+    }
+
+    function failRefresh(message: var): void {
+        stale = prices.length > 0;
+        phase = stale ? "stale" : "error";
+        error = cleanText(message, maxErrorChars);
+    }
+
+    property Process providerProcess: Process {
+        command: [root.executable, "providers"]
+        stdout: StdioCollector {
+            onStreamFinished: {
+                try {
+                    if (text.length <= root.maxOutputChars)
+                        root.providers = root.cleanProviders(JSON.parse(text).providers);
+                } catch (e) {
+                    // The panel retains its default option if discovery fails.
+                }
+            }
         }
     }
 
     property Process fetchProcess: Process {
         id: fetchProc
         stdout: StdioCollector {
-            waitForEnd: true
-            onStreamFinished: root.applySnapshot(text)
+            id: snapshotOutput
         }
         stderr: StdioCollector {
-            waitForEnd: true
-            onStreamFinished: if (String(text || "").trim())
-                root.error = root.cleanText(text, root.maxErrorChars)
+            id: snapshotError
         }
         onRunningChanged: {
             if (running)
@@ -182,17 +217,24 @@ QtObject {
                 fetchWatchdog.stop();
         }
         onExited: function (exitCode, exitStatus) {
-            if (exitCode !== 0)
-                root.phase = root.prices.length ? "stale" : "error";
+            if (root.fetchProvider !== root.requestedProvider) {
+                root.refreshPending = true;
+            } else if (root.fetchTimedOut) {
+                root.failRefresh("Price request timed out");
+            } else if (exitCode !== 0 || exitStatus !== 0) {
+                root.failRefresh(snapshotError.text || "Price request failed");
+            } else {
+                root.applySnapshot(snapshotOutput.text);
+            }
+            Qt.callLater(root.runNextAction);
         }
     }
 
     property Timer fetchWatchdog: Timer {
         interval: root.fetchDeadlineMs
         onTriggered: if (fetchProc.running) {
+            root.fetchTimedOut = true;
             fetchProc.running = false;
-            root.error = "Price request timed out";
-            root.phase = root.prices.length ? "stale" : "error";
         }
     }
 
@@ -226,6 +268,8 @@ QtObject {
             Qt.callLater(root.runNextAction);
         }
     }
+
+    Component.onCompleted: providerProcess.running = true
 
     property Timer refreshTimer: Timer {
         interval: root.refreshMinutes * 60 * 1000
